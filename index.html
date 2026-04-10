@@ -1,0 +1,309 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Live 3D Solar System</title>
+<style>
+*{margin:0;padding:0;overflow:hidden}body{background:#000}canvas{display:block}
+#ui{position:fixed;top:10px;left:10px;color:#fff;font:14px/1.6 monospace;pointer-events:none;text-shadow:0 0 4px #000;z-index:1}
+#controls{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);color:#fff;font:13px monospace;text-align:center;z-index:1}
+#controls input{width:220px;cursor:pointer}
+#info{position:fixed;top:10px;right:10px;color:#ccc;font:12px/1.5 monospace;text-align:right;z-index:1;pointer-events:none}
+#loading{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:#000;color:#fff;font:20px monospace;z-index:10}
+</style>
+</head>
+<body>
+<div id="loading">Loading textures & computing orbits…</div>
+<div id="ui">🌌 Live Solar System<br><small>Scroll=zoom · Drag=orbit · Hover=info</small></div>
+<div id="controls">
+  <input type="date" id="datePicker" style="font:13px monospace;background:#222;color:#fff;border:1px solid #555;padding:2px 6px">
+  <button id="nowBtn" style="font:13px monospace;background:#444;color:#fff;border:1px solid #555;padding:2px 8px;cursor:pointer">Now</button><br>
+  <input type="range" id="speedSlider" min="-365" max="365" step="1" value="0" style="width:220px"><br>
+  Time warp: <span id="speedVal">0</span> days/sec (0 = frozen at date)
+</div>
+<div id="info" aria-live="polite"></div>
+
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.164.1/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.164.1/examples/jsm/"}}</script>
+<script type="module">
+import*as THREE from'three';
+import{OrbitControls}from'three/addons/controls/OrbitControls.js';
+
+// --- Keplerian orbital elements (J2000 epoch + rates per century) ---
+// Source: NASA JPL "Approximate Positions of the Planets"
+// [a0,aR, e0,eR, I0,IR, L0,LR, wbar0,wbarR, O0,OR]
+const KE={
+Mercury:[0.38709927,0.00000037,0.20563593,0.00001906,7.00497902,-0.00594749,252.25032350,149472.67411175,77.45779628,0.16047689,48.33076593,-0.12534081],
+Venus:[0.72333566,0.00000390,0.00677672,-0.00004107,3.39467605,-0.00078890,181.97909950,58517.81538729,131.60246718,0.00268329,76.67984255,-0.27769418],
+Earth:[1.00000261,0.00000562,0.01671123,-0.00004392,-0.00001531,-0.01294668,100.46457166,35999.37244981,102.93768193,0.32327364,0,0],
+Mars:[1.52371034,0.00001847,0.09339410,0.00007882,1.84969142,-0.00813131,-4.55343205,19140.30268499,-23.94362959,0.44441088,49.55953891,-0.29257343],
+Jupiter:[5.20288700,-0.00011607,0.04838624,-0.00013253,1.30439695,-0.00183714,34.39644051,3034.74612775,14.72847983,0.21252668,100.47390909,0.20469106],
+Saturn:[9.53667594,-0.00125060,0.05386179,-0.00050991,2.48599187,0.00193609,49.95424423,1222.49362201,92.59887831,-0.41897216,113.66242448,-0.28867794],
+Uranus:[19.18916464,-0.00196176,0.04725744,-0.00004397,0.77263783,-0.00242939,313.23810451,428.48202785,170.95427630,0.40805281,74.01692503,0.04240589],
+Neptune:[30.06992276,0.00026291,0.00859048,0.00005105,1.77004347,0.00035372,-55.12002969,218.45945325,44.96476227,-0.32241464,131.78422574,-0.00508664]
+};
+
+const DEG=Math.PI/180;
+function solveKepler(M,e){let E=M;for(let i=0;i<20;i++){const dE=(M-E+e*Math.sin(E))/(1-e*Math.cos(E));E+=dE;if(Math.abs(dE)<1e-9)break;}return E;}
+
+function getPlanetPos(name,jd){
+  const T=(jd-2451545.0)/36525;
+  const k=KE[name];
+  const a=k[0]+k[1]*T, e=k[2]+k[3]*T, I=(k[4]+k[5]*T)*DEG;
+  const L=(k[6]+k[7]*T)%360*DEG, wbar=(k[8]+k[9]*T)*DEG, O=(k[10]+k[11]*T)*DEG;
+  const w=wbar-O, M=L-wbar;
+  const E=solveKepler(M,e);
+  const xp=a*(Math.cos(E)-e), yp=a*Math.sqrt(1-e*e)*Math.sin(E);
+  const cosw=Math.cos(w),sinw=Math.sin(w),cosO=Math.cos(O),sinO=Math.sin(O),cosI=Math.cos(I),sinI=Math.sin(I);
+  return{
+    x:xp*(cosw*cosO-sinw*sinO*cosI)+yp*(-sinw*cosO-cosw*sinO*cosI),
+    y:xp*(cosw*sinO+sinw*cosO*cosI)+yp*(-sinw*sinO+cosw*cosO*cosI),
+    z:xp*(sinw*sinI)+yp*(cosw*sinI),
+    dist:a
+  };
+}
+
+function dateToJD(d){
+  let y=d.getUTCFullYear(),m=d.getUTCMonth()+1,day=d.getUTCDate()+d.getUTCHours()/24;
+  if(m<=2){y--;m+=12;}
+  const A=Math.floor(y/100),B=2-A+Math.floor(A/4);
+  return Math.floor(365.25*(y+4716))+Math.floor(30.6001*(m+1))+day+B-1524.5;
+}
+
+// --- Scene setup ---
+const scene=new THREE.Scene();
+const camera=new THREE.PerspectiveCamera(55,innerWidth/innerHeight,0.01,20000);
+camera.position.set(0,25,40);
+const renderer=new THREE.WebGLRenderer({antialias:true});
+renderer.setSize(innerWidth,innerHeight);
+renderer.setPixelRatio(Math.min(devicePixelRatio,2));
+renderer.toneMapping=THREE.NoToneMapping;
+document.body.appendChild(renderer.domElement);
+const controls=new OrbitControls(camera,renderer.domElement);
+controls.enableDamping=true;controls.dampingFactor=0.08;controls.minDistance=0.3;controls.maxDistance=1500;
+controls.zoomSpeed=3;
+controls.rotateSpeed=0.8;
+
+// Lights — low ambient so dark side is visibly dark, strong point light from sun
+scene.add(new THREE.AmbientLight(0x111111));
+const sunLight=new THREE.PointLight(0xffffff,2,0,0); // intensity 2, no distance limit, no decay
+sunLight.position.set(0,0,0);
+scene.add(sunLight);
+
+// Stars
+const sg=new THREE.BufferGeometry(),sp=new Float32Array(9000);
+for(let i=0;i<9000;i++)sp[i]=(Math.random()-0.5)*4000;
+sg.setAttribute('position',new THREE.BufferAttribute(sp,3));
+scene.add(new THREE.Points(sg,new THREE.PointsMaterial({color:0xffffff,size:0.4})));
+
+// Texture loader
+const TL=new THREE.TextureLoader();
+const tex=url=>new Promise(r=>TL.load(url,r,undefined,()=>r(null)));
+
+// Equirectangular texture maps (Solar System Scope — CC BY 4.0, local copies)
+const TEX_BASE='textures/';
+const texURLs={
+  Sun:'2k_sun.jpg',
+  Mercury:'2k_mercury.jpg',
+  Venus:'2k_venus_surface.jpg',
+  Earth:'2k_earth_daymap.jpg',
+  Mars:'2k_mars.jpg',
+  Jupiter:'2k_jupiter.jpg',
+  Saturn:'2k_saturn.jpg',
+  Uranus:'2k_uranus.jpg',
+  Neptune:'2k_neptune.jpg',
+  Moon:'2k_moon.jpg'
+};
+
+// Planet visual config: [name, radius(visual), scaleAU, color(fallback), axialTilt, rotPeriodDays]
+const SCALE=8; // AU to scene units
+const pConfig=[
+  {name:'Mercury',r:0.25,color:0xaaaaaa,tilt:0.03,rotDays:58.6},
+  {name:'Venus',  r:0.35,color:0xe8cda0,tilt:177.4,rotDays:-243},
+  {name:'Earth',  r:0.38,color:0x4488ff,tilt:23.4,rotDays:1},
+  {name:'Mars',   r:0.30,color:0xcc5533,tilt:25.2,rotDays:1.03},
+  {name:'Jupiter',r:1.2, color:0xd4a56a,tilt:3.1,rotDays:0.41},
+  {name:'Saturn', r:1.0, color:0xe8d088,tilt:26.7,rotDays:0.44},
+  {name:'Uranus', r:0.7, color:0x88ccdd,tilt:97.8,rotDays:-0.72},
+  {name:'Neptune',r:0.68,color:0x4466ff,tilt:28.3,rotDays:0.67},
+];
+
+const mkOrbit=(pts)=>{
+  const g=new THREE.BufferGeometry().setFromPoints(pts);
+  return new THREE.Line(g,new THREE.LineBasicMaterial({color:0x444444,transparent:true,opacity:0.25}));
+};
+
+async function init(){
+  // Load all textures in parallel
+  const texMap={};
+  const entries=Object.entries(texURLs);
+  const loaded=await Promise.all(entries.map(([k,v])=>tex(TEX_BASE+v)));
+  entries.forEach(([k],i)=>{texMap[k]=loaded[i];});
+
+  // Sun
+  const sunGeo=new THREE.SphereGeometry(2,64,64);
+  const sunMat=texMap.Sun
+    ?new THREE.MeshBasicMaterial({map:texMap.Sun})
+    :new THREE.MeshBasicMaterial({color:0xffcc00});
+  const sun=new THREE.Mesh(sunGeo,sunMat);
+  scene.add(sun);
+
+  // Sun glow
+  const gc=document.createElement('canvas');gc.width=gc.height=256;
+  const gctx=gc.getContext('2d');
+  const gg=gctx.createRadialGradient(128,128,30,128,128,128);
+  gg.addColorStop(0,'rgba(255,200,50,0.4)');gg.addColorStop(0.5,'rgba(255,150,20,0.1)');gg.addColorStop(1,'rgba(255,100,0,0)');
+  gctx.fillStyle=gg;gctx.fillRect(0,0,256,256);
+  const glow=new THREE.Sprite(new THREE.SpriteMaterial({map:new THREE.CanvasTexture(gc),transparent:true}));
+  glow.scale.set(12,12,1);scene.add(glow);
+
+  // Planets
+  const planets=[];
+  for(const cfg of pConfig){
+    const geo=new THREE.SphereGeometry(cfg.r,48,48);
+    const mat=texMap[cfg.name]
+      ?new THREE.MeshStandardMaterial({map:texMap[cfg.name],roughness:0.7,metalness:0.0})
+      :new THREE.MeshStandardMaterial({color:cfg.color,roughness:0.7,metalness:0.0});
+    const mesh=new THREE.Mesh(geo,mat);
+    mesh.rotation.z=cfg.tilt*DEG;
+    scene.add(mesh);
+
+    // Orbit path (precompute from Kepler for current epoch)
+    const jdNow=dateToJD(new Date());
+    const orbitPts=[];
+    const period={Mercury:0.24,Venus:0.615,Earth:1,Mars:1.88,Jupiter:11.86,Saturn:29.46,Uranus:84.01,Neptune:164.8}[cfg.name];
+    for(let i=0;i<=256;i++){
+      const jd=jdNow+i/256*period*365.25;
+      const p=getPlanetPos(cfg.name,jd);
+      orbitPts.push(new THREE.Vector3(p.x*SCALE,p.z*SCALE,-p.y*SCALE));
+    }
+    scene.add(mkOrbit(orbitPts));
+
+    // Saturn rings
+    let ring=null;
+    if(cfg.name==='Saturn'){
+      const rg=new THREE.RingGeometry(cfg.r*1.4,cfg.r*2.3,64);
+      const rm=new THREE.MeshStandardMaterial({color:0xc8b070,side:THREE.DoubleSide,transparent:true,opacity:0.6,roughness:1});
+      ring=new THREE.Mesh(rg,rm);
+      ring.rotation.x=-Math.PI/2;
+      ring.rotation.z=cfg.tilt*DEG;
+      scene.add(ring);
+    }
+
+    // Moon for Earth
+    let moonMesh=null;
+    if(cfg.name==='Earth'){
+      const mg=new THREE.SphereGeometry(0.1,32,32);
+      const mm=texMap.Moon
+        ?new THREE.MeshStandardMaterial({map:texMap.Moon,roughness:0.7,metalness:0.0})
+        :new THREE.MeshStandardMaterial({color:0xcccccc,roughness:0.7,metalness:0.0});
+      moonMesh=new THREE.Mesh(mg,mm);
+      scene.add(moonMesh);
+    }
+
+    planets.push({...cfg,mesh,ring,moonMesh});
+  }
+
+  // Hover
+  const raycaster=new THREE.Raycaster();
+  const mouse=new THREE.Vector2(-10,-10);
+  const infoEl=document.getElementById('info');
+  const allMeshes=[sun,...planets.map(p=>p.mesh)];
+  const nameMap=new Map([[sun.id,'☀️ Sun'],...planets.map(p=>[p.mesh.id,p.name])]);
+
+  renderer.domElement.addEventListener('mousemove',e=>{
+    mouse.x=(e.clientX/innerWidth)*2-1;
+    mouse.y=-(e.clientY/innerHeight)*2+1;
+  });
+
+  // Double-click to fly to planet
+  const sizeMap=new Map([[sun.id,2],...planets.map(p=>[p.mesh.id,p.r])]);
+  renderer.domElement.addEventListener('dblclick',e=>{
+    mouse.x=(e.clientX/innerWidth)*2-1;
+    mouse.y=-(e.clientY/innerHeight)*2+1;
+    raycaster.setFromCamera(mouse,camera);
+    const hits=raycaster.intersectObjects(allMeshes);
+    if(!hits.length)return;
+    const obj=hits[0].object;
+    const r=sizeMap.get(obj.id)||1;
+    const target=obj.position.clone();
+    const camOffset=target.clone().sub(camera.position).normalize().multiplyScalar(-(r*4));
+    const dest=target.clone().add(camOffset);
+    // Animate camera
+    const start={cx:camera.position.x,cy:camera.position.y,cz:camera.position.z,tx:controls.target.x,ty:controls.target.y,tz:controls.target.z};
+    const end={cx:dest.x,cy:dest.y,cz:dest.z,tx:target.x,ty:target.y,tz:target.z};
+    let t=0;
+    const fly=()=>{
+      t+=0.03;
+      if(t>1)t=1;
+      const s=t*t*(3-2*t); // smoothstep
+      camera.position.set(start.cx+(end.cx-start.cx)*s,start.cy+(end.cy-start.cy)*s,start.cz+(end.cz-start.cz)*s);
+      controls.target.set(start.tx+(end.tx-start.tx)*s,start.ty+(end.ty-start.ty)*s,start.tz+(end.tz-start.tz)*s);
+      if(t<1)requestAnimationFrame(fly);
+    };
+    fly();
+  });
+
+  // Animation — time system
+  let daysPerSec=0; // 0 = frozen at real date
+  let simDate=new Date();
+  const slider=document.getElementById('speedSlider');
+  const speedValEl=document.getElementById('speedVal');
+  const datePicker=document.getElementById('datePicker');
+  datePicker.value=simDate.toISOString().slice(0,10);
+
+  slider.addEventListener('input',()=>{daysPerSec=+slider.value;speedValEl.textContent=daysPerSec;});
+  datePicker.addEventListener('input',()=>{simDate=new Date(datePicker.value+'T12:00:00Z');});
+  document.getElementById('nowBtn').addEventListener('click',()=>{simDate=new Date();datePicker.value=simDate.toISOString().slice(0,10);slider.value=0;daysPerSec=0;speedValEl.textContent='0';});
+
+  let lastTime=performance.now();
+  document.getElementById('loading').style.display='none';
+
+  (function animate(){
+    requestAnimationFrame(animate);
+    const now=performance.now();
+    const dtSec=(now-lastTime)/1000;
+    lastTime=now;
+
+    // Advance sim date by daysPerSec * elapsed real seconds
+    simDate=new Date(simDate.getTime()+daysPerSec*dtSec*86400000);
+    datePicker.value=simDate.toISOString().slice(0,10);
+    const jd=dateToJD(simDate);
+
+    sun.rotation.y=(jd%25.05)/25.05*Math.PI*2; // Sun: ~25.05 day sidereal period
+
+    for(const p of planets){
+      const pos=getPlanetPos(p.name,jd);
+      const x=pos.x*SCALE,y=pos.z*SCALE,z=-pos.y*SCALE;
+      p.mesh.position.set(x,y,z);
+      // Real sidereal rotation: angle = (days elapsed / rotation period) * 2π
+      p.mesh.rotation.y=(jd/Math.abs(p.rotDays))*Math.PI*2*(p.rotDays<0?-1:1);
+
+      if(p.ring){p.ring.position.set(x,y,z);}
+
+      if(p.moonMesh){
+        const moonAngle=(jd/27.3)*Math.PI*2;
+        const mr=0.8;
+        p.moonMesh.position.set(x+Math.cos(moonAngle)*mr,y,z+Math.sin(moonAngle)*mr);
+      }
+    }
+
+    raycaster.setFromCamera(mouse,camera);
+    const hits=raycaster.intersectObjects(allMeshes);
+    if(hits.length){
+      const n=nameMap.get(hits[0].object.id)||'';
+      const obj=hits[0].object;
+      const d=Math.sqrt(obj.position.x**2+obj.position.y**2+obj.position.z**2)/SCALE;
+      infoEl.textContent=n+(n.includes('Sun')?'':`\n${d.toFixed(2)} AU from Sun`);
+    }else infoEl.textContent='';
+
+    controls.update();
+    renderer.render(scene,camera);
+  })();
+}
+
+init();
+addEventListener('resize',()=>{camera.aspect=innerWidth/innerHeight;camera.updateProjectionMatrix();renderer.setSize(innerWidth,innerHeight);});
+</script>
+</body>
+</html>
